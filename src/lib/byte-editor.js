@@ -365,177 +365,114 @@ export function getFirstHighlightedIndex(highlightedIndices) {
 	return first;
 }
 
-function getTypographyMetrics(element) {
-	const styles = getComputedStyle(element);
-	const paddingLeft = Number.parseFloat(styles.paddingLeft) || 0;
-	const paddingRight = Number.parseFloat(styles.paddingRight) || 0;
-	const paddingTop = Number.parseFloat(styles.paddingTop) || 0;
-	const paddingBottom = Number.parseFloat(styles.paddingBottom) || 0;
-	const lineHeight = Number.parseFloat(styles.lineHeight) || 20;
-	const font = styles.font || `${styles.fontSize} ${styles.fontFamily}`;
+// The overlay <pre> mirrors the textarea exactly (same text, font, size, padding and
+// wrapping), so its real browser layout is used to map between characters and screen
+// positions. Re-implementing line wrapping in JS drifts on large inputs.
 
-	const canvas = document.createElement('canvas');
-	const context = canvas.getContext('2d');
-	if (!context) return null;
-	context.font = font;
-
-	const charWidth = context.measureText('0').width || 8;
-	const usableWidth = Math.max(1, element.clientWidth - paddingLeft - paddingRight);
-	const charsPerRow = Math.max(1, Math.floor(usableWidth / charWidth));
-
-	return {
-		paddingLeft,
-		paddingRight,
-		paddingTop,
-		paddingBottom,
-		lineHeight,
-		charWidth,
-		charsPerRow
-	};
+function getTextNodes(container) {
+	const nodes = [];
+	const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+	let node;
+	let offset = 0;
+	while ((node = walker.nextNode())) {
+		nodes.push({ node, start: offset });
+		offset += node.length;
+	}
+	return { nodes, length: offset };
 }
 
-function buildVisualRows(text, charsPerRow, wrapMode = 'char') {
-	const visualRows = [];
-	let absoluteStart = 0;
-	const lines = text.split('\n');
-
-	for (let i = 0; i < lines.length; i += 1) {
-		const line = lines[i];
-
-		if (line.length === 0) {
-			visualRows.push({ start: absoluteStart, length: 0 });
-		} else if (wrapMode === 'word') {
-			let localStart = 0;
-			while (localStart < line.length) {
-				const remaining = line.length - localStart;
-				if (remaining <= charsPerRow) {
-					visualRows.push({ start: absoluteStart + localStart, length: remaining });
-					break;
-				}
-
-				let localEnd = line.lastIndexOf(' ', localStart + charsPerRow - 1);
-				if (localEnd < localStart) {
-					localEnd = localStart + charsPerRow;
-				} else {
-					// Include the whitespace where the break happened.
-					localEnd += 1;
-				}
-
-				visualRows.push({ start: absoluteStart + localStart, length: localEnd - localStart });
-				localStart = localEnd;
-			}
-		} else {
-			for (let offset = 0; offset < line.length; offset += charsPerRow) {
-				const length = Math.min(charsPerRow, line.length - offset);
-				visualRows.push({ start: absoluteStart + offset, length });
-			}
-		}
-
-		absoluteStart += line.length;
-		if (i < lines.length - 1) absoluteStart += 1;
+function getCharRect(textNodes, range, charIndex) {
+	const { nodes } = textNodes;
+	let low = 0;
+	let high = nodes.length - 1;
+	while (low < high) {
+		const mid = (low + high + 1) >> 1;
+		if (nodes[mid].start <= charIndex) low = mid;
+		else high = mid - 1;
 	}
 
-	return visualRows;
+	const entry = nodes[low];
+	if (!entry) return null;
+	const localIndex = charIndex - entry.start;
+	if (localIndex < 0 || localIndex >= entry.node.length) return null;
+
+	range.setStart(entry.node, localIndex);
+	range.setEnd(entry.node, localIndex + 1);
+	const rects = range.getClientRects();
+	// A wrapped character may yield several rects; the last one is where it is drawn.
+	const rect = rects.length > 0 ? rects[rects.length - 1] : range.getBoundingClientRect();
+	if (!rect || rect.height === 0) return null;
+	return rect;
 }
 
-function getVisualPositionFromIndex(text, charIndex, charsPerRow, wrapMode = 'char') {
-	const visualRows = buildVisualRows(text, charsPerRow, wrapMode);
+export function getCharIndexFromMouse(event, overlayElement) {
+	if (!overlayElement) return null;
 
-	for (let row = 0; row < visualRows.length; row += 1) {
-		const current = visualRows[row];
-		const rowEnd = current.start + current.length;
-		if (charIndex >= current.start && charIndex < rowEnd) {
-			return { row, col: charIndex - current.start };
-		}
-	}
+	const textNodes = getTextNodes(overlayElement);
+	if (textNodes.length === 0) return null;
 
-	// Cursor exactly at end of text belongs to last row.
-	if (visualRows.length > 0 && charIndex === text.length) {
-		const last = visualRows[visualRows.length - 1];
-		return { row: visualRows.length - 1, col: last.length };
+	const x = event.clientX;
+	const y = event.clientY;
+	const range = document.createRange();
+	const lineHeight = Number.parseFloat(getComputedStyle(overlayElement).lineHeight) || 0;
+
+	// Characters are laid out in reading order, so (row, column) is monotonic in the index.
+	let low = 0;
+	let high = textNodes.length - 1;
+	while (low <= high) {
+		const mid = (low + high) >> 1;
+		const rect = getCharRect(textNodes, range, mid);
+		if (!rect) return null;
+
+		// Glyph boxes are shorter than the line box; use the full line height so the
+		// gap between two rows still belongs to a row.
+		const halfLine = Math.max(lineHeight, rect.height) / 2;
+		const center = rect.top + rect.height / 2;
+		if (y < center - halfLine) high = mid - 1;
+		else if (y >= center + halfLine) low = mid + 1;
+		else if (x < rect.left) high = mid - 1;
+		else if (x >= rect.right) low = mid + 1;
+		else return mid;
 	}
 
 	return null;
 }
 
 export function ensureCharVisible(
-	element,
-	text,
+	scrollElement,
+	overlayElement,
 	charIndex,
-	{ behavior = 'smooth', marginRows = 1, marginCols = 2, wrapMode = 'char' } = {}
+	{ behavior = 'smooth', marginRows = 1 } = {}
 ) {
-	if (!element || !text || charIndex === null || charIndex < 0 || charIndex >= text.length) return;
+	if (!scrollElement || !overlayElement || charIndex === null || charIndex < 0) return;
 
-	const metrics = getTypographyMetrics(element);
-	if (!metrics) return;
+	const textNodes = getTextNodes(overlayElement);
+	if (charIndex >= textNodes.length) return;
 
-	const pos = getVisualPositionFromIndex(text, charIndex, metrics.charsPerRow, wrapMode);
-	if (!pos) return;
+	const rect = getCharRect(textNodes, document.createRange(), charIndex);
+	if (!rect) return;
 
-	const x = metrics.paddingLeft + pos.col * metrics.charWidth;
-	const y = metrics.paddingTop + pos.row * metrics.lineHeight;
-	const xMargin = marginCols * metrics.charWidth;
-	const yMargin = marginRows * metrics.lineHeight;
+	const overlayRect = overlayElement.getBoundingClientRect();
+	const styles = getComputedStyle(scrollElement);
+	const paddingTop = Number.parseFloat(styles.paddingTop) || 0;
+	const paddingBottom = Number.parseFloat(styles.paddingBottom) || 0;
 
-	const viewLeft = element.scrollLeft + metrics.paddingLeft;
-	const viewRight = element.scrollLeft + element.clientWidth - metrics.paddingRight;
-	const viewTop = element.scrollTop + metrics.paddingTop;
-	const viewBottom = element.scrollTop + element.clientHeight - metrics.paddingBottom;
+	// Position of the character inside the scrollable content.
+	const top = rect.top - overlayRect.top - overlayElement.clientTop + overlayElement.scrollTop;
+	const bottom = top + rect.height;
+	const margin = marginRows * rect.height;
 
-	let nextScrollLeft = element.scrollLeft;
-	let nextScrollTop = element.scrollTop;
-	let didChange = false;
+	const viewTop = scrollElement.scrollTop + paddingTop;
+	const viewBottom = scrollElement.scrollTop + scrollElement.clientHeight - paddingBottom;
 
-	if (x - xMargin < viewLeft) {
-		nextScrollLeft = Math.max(0, x - xMargin - metrics.paddingLeft);
-		didChange = true;
-	} else if (x + metrics.charWidth + xMargin > viewRight) {
-		nextScrollLeft = Math.max(
-			0,
-			x + metrics.charWidth + xMargin - (element.clientWidth - metrics.paddingRight)
-		);
-		didChange = true;
+	let nextScrollTop = null;
+	if (top - margin < viewTop) {
+		nextScrollTop = Math.max(0, top - margin - paddingTop);
+	} else if (bottom + margin > viewBottom) {
+		nextScrollTop = Math.max(0, bottom + margin - (scrollElement.clientHeight - paddingBottom));
 	}
 
-	if (y - yMargin < viewTop) {
-		nextScrollTop = Math.max(0, y - yMargin - metrics.paddingTop);
-		didChange = true;
-	} else if (y + metrics.lineHeight + yMargin > viewBottom) {
-		nextScrollTop = Math.max(
-			0,
-			y + metrics.lineHeight + yMargin - (element.clientHeight - metrics.paddingBottom)
-		);
-		didChange = true;
+	if (nextScrollTop !== null) {
+		scrollElement.scrollTo({ top: nextScrollTop, behavior });
 	}
-
-	if (didChange) {
-		element.scrollTo({
-			left: nextScrollLeft,
-			top: nextScrollTop,
-			behavior
-		});
-	}
-}
-
-export function getCharIndexFromMouse(event, element, text, { wrapMode = 'char' } = {}) {
-	if (!text.length) return null;
-
-	const rect = element.getBoundingClientRect();
-	const metrics = getTypographyMetrics(element);
-	if (!metrics) return null;
-
-	const x = event.clientX - rect.left + element.scrollLeft - metrics.paddingLeft;
-	const y = event.clientY - rect.top + element.scrollTop - metrics.paddingTop;
-
-	if (x < 0 || y < 0) return null;
-
-	const row = Math.floor(y / metrics.lineHeight);
-	const col = Math.floor(x / metrics.charWidth);
-	const visualRows = buildVisualRows(text, metrics.charsPerRow, wrapMode);
-
-	if (row < 0 || row >= visualRows.length) return null;
-	const visualRow = visualRows[row];
-	if (col < 0 || col >= visualRow.length) return null;
-
-	return visualRow.start + col;
 }

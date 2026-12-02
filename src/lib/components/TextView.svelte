@@ -18,6 +18,9 @@
 	let editBytes = new Uint8Array([]);
 	let editorEl = $state();
 	let overlayEl = $state();
+	// The view under the mouse must not auto-scroll, or the hovered character moves away.
+	let isPointerInside = false;
+	let lastPointer = null;
 
 	$effect(() => {
 		if (!isFocused) {
@@ -35,9 +38,9 @@
 	);
 
 	$effect(() => {
-		if (!highlightRange || !editorEl) return;
+		if (!highlightRange || !editorEl || isPointerInside) return;
 
-		ensureCharVisible(editorEl, text, highlightRange.start);
+		ensureCharVisible(editorEl, overlayEl, highlightRange.start);
 		syncScroll();
 	});
 
@@ -130,7 +133,10 @@
 	}
 
 	function handleMouseMove(event) {
-		const charIndex = getCharIndexFromMouse(event, editorEl, text);
+		isPointerInside = true;
+		lastPointer = { clientX: event.clientX, clientY: event.clientY };
+		syncScroll();
+		const charIndex = getCharIndexFromMouse(event, overlayEl);
 		if (charIndex === null) {
 			setHover(null, 0);
 			return;
@@ -152,8 +158,15 @@
 	}
 
 	function clearHover() {
+		isPointerInside = false;
 		if (!hoveredByteRange) return;
 		setHover(null, 0);
+	}
+
+	function handleScroll() {
+		syncScroll();
+		// Scrolling moves the text under a resting mouse without a mousemove event.
+		if (isPointerInside && lastPointer) handleMouseMove(lastPointer);
 	}
 
 	function syncScroll() {
@@ -192,7 +205,7 @@
 			onblur={handleBlur}
 			onmousemove={handleMouseMove}
 			onmouseleave={clearHover}
-			onscroll={syncScroll}
+			onscroll={handleScroll}
 			spellcheck="false"
 			wrap="soft"
 			aria-label="Text editor"></textarea>
@@ -252,6 +265,7 @@
 		overflow-wrap: anywhere;
 		overflow-x: hidden;
 		overflow-y: auto;
+		scrollbar-gutter: stable;
 	}
 
 	@media (max-width: 750px) {
@@ -269,6 +283,9 @@
 		inset: 0;
 		margin: 0;
 		pointer-events: none;
+		/* Only scrolled via syncScroll; wheel events must not move it on its own. */
+		overflow: hidden;
+		overflow-anchor: none;
 		background: #f5f8fc;
 		color: transparent;
 	}
@@ -285,12 +302,19 @@
 		resize: none;
 	}
 
+	/* box-shadow instead of border/padding so the overlay layout stays identical to the textarea */
 	.highlighted {
-		background: #ffe69c;
-		color: #1d2a3a;
+		background: #ffc107;
+		color: #000;
+		border-radius: 2px;
+		box-shadow: 0 0 0 2px #e8590c;
+		box-decoration-break: clone;
+		-webkit-box-decoration-break: clone;
 	}
 
 	:global(html[data-bs-theme='dark']) .highlighted {
-		background-color: #1d2a3a;
+		background: #d9480f;
+		color: #fff;
+		box-shadow: 0 0 0 2px #ffd43b;
 	}
 </style>
